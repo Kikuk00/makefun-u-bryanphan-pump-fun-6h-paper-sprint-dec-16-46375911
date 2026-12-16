@@ -1,37 +1,40 @@
-// Second-wave breakout strategy for the pump.fun 6h paper sprint (Dec 16).
+// Dec 16 pump.fun paper sprint — hunting the second wave, not the launch.
 //
-// Idea: skip the chaotic first seconds of a coin's life. Wait until a curve is
-// mature and then shows a fresh, broad-based second wave: price up strongly
-// over the last 30 slots, many distinct buyers in that window, net SOL
-// inflow, and price still near the window high (not already rolling over).
-// Take only the single best candidate per batch, keep total main exposure
-// small against the 10 SOL paper bankroll, and stop opening new mains once
-// marked equity falls under the floor. Small profit with small drawdown is
-// the target profile: the guardrails (net > 0, drawdown <= 50%, round trips
-// of >= 0.01 SOL on >= 20 coins) matter as much as raw PnL.
+// Fresh launches are mostly noise: snipers, bundles, instant dumps. This bot
+// sits out that opening scramble and only pays attention once a curve has
+// some age and depth behind it, then demands a renewed push — a steep climb
+// across the recent window, a crowd of separate buyers behind it, more SOL
+// flowing in than out, and a price that has not already started fading from
+// the window's peak. At most one such coin is bought per batch, positions
+// stay small next to the 10 SOL paper stack, and new risk stops entirely if
+// marked equity sinks through the floor. The scoreboard rewards net PnL but
+// the guardrails (finish positive, keep drawdown under half, round-trip at
+// least 0.01 SOL on at least 20 coins) shape the sizing as much as profit.
 //
-// Exits are asymmetric: a hard stop, no fixed take-profit, a trailing stop
-// that arms only after a large run and then exits well below the peak mark,
-// a time exit, and one small pyramid add on a main that is working. Winners
-// are allowed to run; losers are cut quickly. Refused or failed sells retry
-// next batch with escalating slippage so a rejected sell never jams a
-// position into the end-of-window flattening.
+// Exits lean the other way from entries: cut losers at a fixed ratio, give
+// winners room with no take-profit, trail only after a big advance has armed
+// the trail, leave on a clock if nothing happens, and add once to a main
+// position that is already working. A sell the market refuses is retried on
+// the next batch with wider slippage each time, so one rejection cannot pin
+// a position open until the harness flattens everything.
 //
-// Guardrail probes: main trades alone may not reach 20 round-trip coins in
-// 6 hours, so the fifth position slot runs paced 0.012 SOL probes on liquid,
-// calm coins (bought, held ~40 slots, sold) until well over 20 distinct
-// coins have round-tripped. Probes are kept small and on deep curves so
-// their expected cost is roughly the fees.
+// Main trades might not touch 20 coins inside six hours, so the spare
+// position slot is spent on tiny paced probes: calm, reasonably deep coins,
+// bought small, held briefly, sold again, repeated until the round-trip
+// count is comfortably past the guardrail. Their job is coverage, not PnL,
+// and keeping them small and liquid keeps their cost near the fees.
 //
-// Deterministic: no clock, no environment, no randomness, no network. All
-// state derives from the batches the harness sends after its hello.
-// Parameters are plain constants (DEFAULT_PARAMS); the optional argument
-// exists only so the same code can be swept offline against the kit's dev
-// dataset, scoring the orders each batch would place at each slot.
+// Everything is a pure function of the batches received: no wall clock, no
+// environment reads, no randomness, no network. Knobs live in DEFAULT_PARAMS
+// and createStrategy accepts overrides purely so the same code can be swept
+// offline against the kit's dev data.
 
 import type { Bot, BotState, OrderInput } from './vendor/makefun-bot.ts';
 
-const sol = (x: number): bigint => BigInt(Math.round(x * 1e9));
+// SOL amounts in the params are human units; on the wire they are lamports.
+function toLamports(solAmount: number): bigint {
+  return BigInt(Math.round(solAmount * 1_000_000_000));
+}
 
 export interface Params {
   minAgeSlots: number;
@@ -57,22 +60,22 @@ export interface Params {
   probeHoldSlots: number;
 }
 
-// Dec 16 retune on this kit's dev dataset (kit pilot sim, coordinate sweep
-// scored as the mean over four failed-tx draws, checked on eight more draws
-// and four ~6h quarters). Starting from the Dec 15 values (dev mean +4.348
-// SOL, worst draw +4.119, max drawdown 5.41%), three changes each improved
-// the mean on their own and together: a bigger pyramid (+0.40 SOL at +20%,
-// was +0.20), an earlier trailing arm (1.6, was 1.9), and a shorter time
-// exit (450 slots, was 650). Together: mean +5.371 SOL, worst draw +5.097,
-// +3.840 without the best coin, max drawdown 5.12%, 71 round-trip coins,
-// 155 fills, and all four quarters positive (+0.016 / +0.545 / +1.748 /
-// +2.910). Stake, reserve, breakout shape, stop, and probe pace alternatives
-// scored worse or only trivially better, so they keep the Dec 15 values:
-// age 60, 6 buyers, 0.50 SOL stake capped at 99.5% of the 1%-of-reserve
-// order cap, 1.6 SOL main exposure, rise 1.7 over 30 slots, near-high 0.92,
-// reserve >= 10 SOL, -20% stop, trailing giveback 0.62, probes held 40
-// slots. The graded window is unseen forward data, so dev PnL is not a
-// forecast.
+// Tuned on this kit's dev window with the pilot simulator: a coordinate
+// sweep scored as the mean over four failed-transaction draws, then sanity
+// checked on eight further draws and on four roughly-six-hour quarters.
+// Versus the previous day's settings (dev mean +4.348 SOL, worst draw
+// +4.119, drawdown 5.41%) three knobs moved, each helping alone and more
+// together: the pyramid add grew to 0.40 SOL at +20% (from 0.20), the
+// trailing stop arms earlier at 1.6x (from 1.9x), and the time exit
+// shortened to 450 slots (from 650). Combined that gave mean +5.371 SOL,
+// worst draw +5.097, +3.840 with the best coin removed, 5.12% max drawdown,
+// 71 round-trip coins and 155 fills, with every quarter in the black
+// (+0.016 / +0.545 / +1.748 / +2.910). Everything else — 60-slot minimum
+// age, 6 buyers, 0.50 SOL stake trimmed to 99.5% of the 1%-of-reserve order
+// cap, 1.6 SOL main exposure, 1.7x rise over 30 slots, 0.92 near-high, 10
+// SOL reserve floor, -20% stop, 0.62 trail giveback, 40-slot probe holds —
+// stayed put because the alternatives tested worse or barely differed. The
+// graded window is unseen forward data, so none of this is a forecast.
 export const DEFAULT_PARAMS: Params = {
   minAgeSlots: 60,
   minReserveSol: 10,
@@ -97,393 +100,423 @@ export const DEFAULT_PARAMS: Params = {
   probeHoldSlots: 40,
 };
 
-const PROBE_SIZE = sol(0.012);
-const PROBE_MIN_RESERVE = sol(1.5);
-const PROBE_FIRST_AT = 100; // elapsed slots before the first probe
-const PROBE_LAST_START = 50_000; // elapsed slots; final window is ~6h
+// Probe sizing/pacing that the sweep never needed to move.
+const PROBE_LAMPORTS = toLamports(0.012);
+const PROBE_RESERVE_FLOOR = toLamports(1.5);
+const PROBE_EARLIEST = 100; // elapsed slots before probing may begin
+const PROBE_LATEST_START = 50_000; // elapsed slots; the window runs ~6h
 
-interface Sample {
-  slot: number;
-  price: number;
+// One price observation for a watched coin.
+type Tick = { at: number; px: number };
+// One observed trade, kept only long enough to measure recent flow.
+type Flow = { at: number; who: string; buy: boolean; sol: number };
+// Everything remembered about a coin that is not (yet) a position.
+interface Watch {
+  seenFrom: number;
+  ticks: Tick[];
+  flows: Flow[];
+  lastFlowAt: number;
 }
-interface TradeMark {
-  slot: number;
-  user: string;
-  isBuy: boolean;
-  solAmount: number; // SOL units, float is fine for flow sums
-}
-interface CoinWatch {
-  firstSeen: number;
-  samples: Sample[];
-  trades: TradeMark[];
-  lastTradeSlot: number;
-}
-interface Held {
-  kind: 'main' | 'probe';
-  entrySlot: number;
-  peakRatio: number;
-  pyramided: boolean;
-  sellSent: boolean;
-  sellAttempts: number;
+// Bookkeeping for a position this bot opened (or is opening).
+interface OpenNote {
+  role: 'main' | 'probe';
+  openedAt: number;
+  bestRatio: number;
+  added: boolean;
+  exitSent: boolean;
+  exitRefusals: number;
 }
 
 export function createStrategy(overrides: Partial<Params> = {}): Bot {
-  const P: Params = { ...DEFAULT_PARAMS, ...overrides };
-  const MIN_RESERVE = sol(P.minReserveSol);
-  const STAKE = sol(P.stakeSol);
-  const MIN_STAKE = sol(P.minStakeSol);
-  const MAX_EXPOSURE = sol(P.maxExposureSol);
-  const EQUITY_FLOOR = sol(P.equityFloorSol);
-  const PYRAMID_SIZE = sol(P.pyramidSol);
+  const cfg: Params = Object.assign({}, DEFAULT_PARAMS, overrides);
+  const reserveFloor = toLamports(cfg.minReserveSol);
+  const mainStake = toLamports(cfg.stakeSol);
+  const smallestStake = toLamports(cfg.minStakeSol);
+  const exposureCeiling = toLamports(cfg.maxExposureSol);
+  const equityFloor = toLamports(cfg.equityFloorSol);
+  const pyramidStake = toLamports(cfg.pyramidSol);
+  const guardrailBuy = toLamports(0.01);
 
-  const watch = new Map<string, CoinWatch>();
-  const held = new Map<string, Held>();
-  const mainTraded = new Set<string>();
-  const boughtBig = new Set<string>(); // filled buys >= 0.01 SOL
-  const soldAfter = new Set<string>(); // filled sells on those mints
-  let firstSlot = -1;
-  let lastMainEntrySlot = -1_000_000;
-  let nextProbeAt = PROBE_FIRST_AT;
-  let probeInFlight = false;
+  const watches = new Map<string, Watch>();
+  const open = new Map<string, OpenNote>();
+  const mainEver = new Set<string>(); // mints already given a main entry
+  const bigBuys = new Set<string>(); // filled buys of at least 0.01 SOL
+  const laterSells = new Set<string>(); // filled sells on those same mints
+  let anchorSlot = -1; // first slot seen; elapsed time is measured from it
+  let lastMainAt = -1_000_000;
+  let probeNotBefore = PROBE_EARLIEST;
+  let probeBusy = false;
 
-  const priceOf = (state: BotState, mint: string): number => {
-    const c = state.curves.get(mint);
-    if (c === undefined || c.virtual_token_reserves === 0n) return 0;
-    return Number(c.virtual_quote_reserves) / Number(c.virtual_token_reserves);
-  };
+  // Spot price in SOL per token from the virtual reserves; 0 when unknown.
+  function spotPx(state: BotState, mint: string): number {
+    const curve = state.curves.get(mint);
+    if (!curve || curve.virtual_token_reserves === 0n) return 0;
+    return Number(curve.virtual_quote_reserves) / Number(curve.virtual_token_reserves);
+  }
 
-  // Mark value / cost for a held position, using curve spot price.
-  const ratioOf = (state: BotState, mint: string): number => {
+  // Current mark divided by what the position cost; 1 when it cannot be
+  // marked, so missing data alone never triggers an exit.
+  function markRatio(state: BotState, mint: string): number {
     const pos = state.positions.get(mint);
-    const c = state.curves.get(mint);
-    if (pos === undefined || c === undefined || pos.cost_lamports === 0n) return 1;
-    if (c.virtual_token_reserves === 0n) return 1;
-    const value =
-      (Number(pos.token_amount) * Number(c.virtual_quote_reserves)) /
-      Number(c.virtual_token_reserves);
-    return value / Number(pos.cost_lamports);
-  };
+    const curve = state.curves.get(mint);
+    if (!pos || !curve || pos.cost_lamports === 0n) return 1;
+    if (curve.virtual_token_reserves === 0n) return 1;
+    const marked =
+      (Number(pos.token_amount) * Number(curve.virtual_quote_reserves)) /
+      Number(curve.virtual_token_reserves);
+    return marked / Number(pos.cost_lamports);
+  }
 
-  const equity = (state: BotState): bigint => {
-    let total = state.cash;
-    for (const [mint, pos] of state.positions) {
-      const c = state.curves.get(mint);
-      if (c === undefined || c.virtual_token_reserves === 0n) continue;
-      const value =
-        (Number(pos.token_amount) * Number(c.virtual_quote_reserves)) /
-        Number(c.virtual_token_reserves);
-      total += BigInt(Math.max(0, Math.floor(value)));
-    }
-    return total;
-  };
+  // Cash plus every position marked at spot, in lamports.
+  function markedEquity(state: BotState): bigint {
+    let sum = state.cash;
+    state.positions.forEach((pos, mint) => {
+      const curve = state.curves.get(mint);
+      if (!curve || curve.virtual_token_reserves === 0n) return;
+      const marked =
+        (Number(pos.token_amount) * Number(curve.virtual_quote_reserves)) /
+        Number(curve.virtual_token_reserves);
+      sum += BigInt(Math.max(0, Math.floor(marked)));
+    });
+    return sum;
+  }
 
-  const pendingMints = (state: BotState): Set<string> => {
-    const s = new Set<string>();
-    for (const p of state.pending.values()) s.add(p.order.mint);
-    return s;
-  };
+  // Mints with an order still in flight.
+  function inFlightMints(state: BotState): Set<string> {
+    const mints = new Set<string>();
+    state.pending.forEach((p) => mints.add(p.order.mint));
+    return mints;
+  }
 
-  const roundTrips = (): number => {
+  // Distinct coins with a big filled buy and a later filled sell.
+  function completedTrips(): number {
+    let count = 0;
+    bigBuys.forEach((mint) => {
+      if (laterSells.has(mint)) count++;
+    });
+    return count;
+  }
+
+  // The per-order cap with a small safety margin shaved off.
+  function trimmedCap(state: BotState, mint: string): bigint {
+    return (state.maxBuyLamports(mint) * 995n) / 1000n;
+  }
+
+  // Buys already queued in this batch's reply; each one will occupy a
+  // position slot if it fills, so entry gates count them up front.
+  function queuedBuys(orders: OrderInput[]): number {
     let n = 0;
-    for (const m of boughtBig) if (soldAfter.has(m)) n += 1;
+    for (const order of orders) {
+      if (order.side === 'buy') n++;
+    }
     return n;
-  };
+  }
+
+  // Price at the start of the lookback window: the newest tick at or before
+  // the cutoff, or 0 when the coin has no history that far back.
+  function windowBasePx(watch: Watch, cutoff: number): number {
+    let base = 0;
+    for (const tick of watch.ticks) {
+      if (tick.at <= cutoff) base = tick.px;
+    }
+    return base;
+  }
 
   return {
     onBatch(state, batch) {
-      const slot = batch.slot;
-      if (firstSlot < 0) firstSlot = slot;
-      const elapsed = slot - firstSlot;
-      const orders: OrderInput[] = [];
-      const orderCap = state.hello.caps.max_orders_per_batch;
-      const txFee = state.txFeeLamports();
-      let free = state.freeCashLamports();
-      const pending = pendingMints(state);
+      const now = batch.slot;
+      if (anchorSlot < 0) anchorSlot = now;
+      const elapsed = now - anchorSlot;
+      const out: OrderInput[] = [];
+      const batchCap = state.hello.caps.max_orders_per_batch;
+      const fee = state.txFeeLamports();
+      let spendable = state.freeCashLamports();
+      const inFlight = inFlightMints(state);
 
-      // ---- learn from fills: guardrail accounting + probe bookkeeping
-      for (const f of batch.fills) {
-        if (f.status !== 'filled') {
-          const h = held.get(f.mint);
-          if (f.side === 'sell' && h !== undefined) {
-            // A refused/failed exit must not jam the position: allow a retry
-            // next batch, at wider slippage (see sellAttempts below).
-            h.sellSent = false;
-            h.sellAttempts += 1;
+      // --- What the market told us about earlier orders -------------------
+      for (const fill of batch.fills) {
+        if (fill.status === 'filled') {
+          if (fill.side === 'buy' && BigInt(fill.quote_lamports) >= guardrailBuy) {
+            bigBuys.add(fill.mint);
           }
-          if (f.side === 'buy' && h !== undefined && !state.positions.has(f.mint)) {
-            // Entry never landed (slippage/failed tx): free the slot. A main
-            // mint stays in mainTraded so we do not chase the same spike.
-            if (h.kind === 'probe') probeInFlight = false;
-            held.delete(f.mint);
-          }
+          if (fill.side === 'sell' && bigBuys.has(fill.mint)) laterSells.add(fill.mint);
           continue;
         }
-        if (f.side === 'buy' && BigInt(f.quote_lamports) >= sol(0.01)) boughtBig.add(f.mint);
-        if (f.side === 'sell' && boughtBig.has(f.mint)) soldAfter.add(f.mint);
-      }
-
-      // ---- ingest events into per-coin watch state
-      const touched = new Set<string>();
-      for (const e of batch.events) {
-        let w = watch.get(e.mint);
-        if (w === undefined) {
-          w = { firstSeen: e.slot, samples: [], trades: [], lastTradeSlot: e.slot };
-          watch.set(e.mint, w);
-        }
-        if (e.event === 'TradeEvent') {
-          w.lastTradeSlot = e.slot;
-          w.trades.push({
-            slot: e.slot,
-            user: e.user,
-            isBuy: e.is_buy,
-            solAmount: Number(BigInt(e.sol_amount)) / 1e9,
-          });
-          touched.add(e.mint);
-        }
-      }
-      for (const mint of touched) {
-        const w = watch.get(mint)!;
-        const p = priceOf(state, mint);
-        if (p > 0) {
-          const last = w.samples[w.samples.length - 1];
-          if (last !== undefined && last.slot === slot) last.price = p;
-          else w.samples.push({ slot, price: p });
-        }
-        // prune history beyond what the signals need
-        while (w.samples.length > 0 && w.samples[0]!.slot < slot - 90) w.samples.shift();
-        while (w.trades.length > 0 && w.trades[0]!.slot < slot - 45) w.trades.shift();
-      }
-      // forget long-dead coins we do not hold, to bound memory
-      if (watch.size > 4000) {
-        for (const [mint, w] of watch) {
-          if (slot - w.lastTradeSlot > 3000 && !held.has(mint)) watch.delete(mint);
+        const note = open.get(fill.mint);
+        if (!note) continue;
+        if (fill.side === 'sell') {
+          // Refused exit: re-arm it for the next batch; the refusal count
+          // widens the slippage on each retry (see the exit block below).
+          note.exitSent = false;
+          note.exitRefusals++;
+        } else if (!state.positions.has(fill.mint)) {
+          // Entry never landed, so release the slot. A main mint stays in
+          // mainEver: a spike that rejected us once is not chased again.
+          if (note.role === 'probe') probeBusy = false;
+          open.delete(fill.mint);
         }
       }
 
-      // ---- reconcile held records with the account
-      for (const [mint, h] of held) {
-        if (!state.positions.has(mint) && !pending.has(mint)) {
-          if (h.kind === 'probe') probeInFlight = false;
-          held.delete(mint);
+      // --- Fold this batch's trades into the per-coin watches -------------
+      const active = new Set<string>();
+      for (const ev of batch.events) {
+        let watch = watches.get(ev.mint);
+        if (!watch) {
+          watch = { seenFrom: ev.slot, ticks: [], flows: [], lastFlowAt: ev.slot };
+          watches.set(ev.mint, watch);
         }
+        if (ev.event !== 'TradeEvent') continue;
+        watch.lastFlowAt = ev.slot;
+        watch.flows.push({
+          at: ev.slot,
+          who: ev.user,
+          buy: ev.is_buy,
+          sol: Number(BigInt(ev.sol_amount)) / 1e9,
+        });
+        active.add(ev.mint);
+      }
+      active.forEach((mint) => {
+        const watch = watches.get(mint)!;
+        const px = spotPx(state, mint);
+        if (px > 0) {
+          const tail = watch.ticks[watch.ticks.length - 1];
+          if (tail && tail.at === now) tail.px = px;
+          else watch.ticks.push({ at: now, px });
+        }
+        // Only the recent past feeds the signals; drop the rest.
+        while (watch.ticks.length > 0 && watch.ticks[0]!.at < now - 90) watch.ticks.shift();
+        while (watch.flows.length > 0 && watch.flows[0]!.at < now - 45) watch.flows.shift();
+      });
+      // Bound memory: forget coins silent for a long stretch that we do not
+      // hold, but only once the watch table has grown large.
+      if (watches.size > 4000) {
+        watches.forEach((watch, mint) => {
+          if (now - watch.lastFlowAt > 3000 && !open.has(mint)) watches.delete(mint);
+        });
       }
 
-      // ---- exits and pyramid adds for held positions
-      let mainCount = 0;
+      // --- Drop notes for positions that no longer exist ------------------
+      open.forEach((note, mint) => {
+        if (state.positions.has(mint) || inFlight.has(mint)) return;
+        if (note.role === 'probe') probeBusy = false;
+        open.delete(mint);
+      });
+
+      // --- How much main risk is already on --------------------------------
+      let mainSlotsUsed = 0;
       let mainExposure = 0n;
-      for (const [mint, h] of held) {
-        if (h.kind !== 'main') continue;
-        if (state.positions.has(mint) || pending.has(mint)) mainCount += 1;
+      open.forEach((note, mint) => {
+        if (note.role !== 'main') return;
+        if (state.positions.has(mint) || inFlight.has(mint)) mainSlotsUsed++;
         const pos = state.positions.get(mint);
-        if (pos !== undefined) mainExposure += pos.cost_lamports;
-      }
-      for (const p of state.pending.values()) {
-        if (p.order.side === 'buy' && held.get(p.order.mint)?.kind === 'main') {
+        if (pos) mainExposure += pos.cost_lamports;
+      });
+      state.pending.forEach((p) => {
+        if (p.order.side === 'buy' && open.get(p.order.mint)?.role === 'main') {
           mainExposure += BigInt(p.order.quote_lamports);
         }
-      }
+      });
 
-      for (const [mint, h] of held) {
+      // --- Exits first, then the one allowed add ---------------------------
+      open.forEach((note, mint) => {
         const pos = state.positions.get(mint);
-        if (pos === undefined || pending.has(mint) || h.sellSent) continue;
+        if (!pos || inFlight.has(mint) || note.exitSent) return;
         const curve = state.curves.get(mint);
-        if (curve === undefined || curve.complete) continue;
-        const ratio = ratioOf(state, mint);
-        if (ratio > h.peakRatio) h.peakRatio = ratio;
-        const age = slot - h.entrySlot;
-        let exit = false;
-        if (h.kind === 'probe') {
-          exit = age >= P.probeHoldSlots || ratio <= 0.93 || ratio >= 1.15;
-        } else {
-          exit =
-            ratio <= P.stopRatio ||
-            age >= P.timeExitSlots ||
-            (h.peakRatio >= P.trailArm && ratio <= h.peakRatio * P.trailGiveback);
-        }
-        if (exit && orders.length < orderCap && free >= txFee) {
-          // Escalate slippage on each refused exit so a stop/probe sell
-          // eventually lands instead of riding a dead coin to flattening.
-          const base = h.kind === 'main' ? 3000 : 800;
-          const slippage = Math.min(10_000, base + h.sellAttempts * 2500);
-          orders.push({
-            side: 'sell',
-            mint,
-            token_amount: pos.token_amount,
-            max_slippage_bps: slippage,
-          });
-          h.sellSent = true;
-          free -= txFee;
-          continue;
-        }
-        // one pyramid add on a main that is working
-        if (
-          h.kind === 'main' &&
-          !h.pyramided &&
-          ratio >= P.pyramidAt &&
-          age >= 10 &&
-          orders.length < orderCap
-        ) {
-          const cap = state.maxBuyLamports(mint);
-          let size = PYRAMID_SIZE;
-          const capSize = (cap * 995n) / 1000n;
-          if (size > capSize) size = capSize;
-          if (
-            size >= sol(0.02) &&
-            mainExposure + size <= MAX_EXPOSURE + PYRAMID_SIZE &&
-            free >= size + txFee
-          ) {
-            orders.push({ side: 'buy', mint, quote_lamports: size, max_slippage_bps: 1200 });
-            h.pyramided = true;
-            mainExposure += size;
-            free -= size + txFee;
-          }
-        }
-      }
+        if (!curve || curve.complete) return;
+        const ratio = markRatio(state, mint);
+        if (ratio > note.bestRatio) note.bestRatio = ratio;
+        const heldFor = now - note.openedAt;
 
-      const committed = state.committedPositionCount() + orders.filter((o) => o.side === 'buy').length;
+        const shouldExit =
+          note.role === 'probe'
+            ? heldFor >= cfg.probeHoldSlots || ratio <= 0.93 || ratio >= 1.15
+            : ratio <= cfg.stopRatio ||
+              heldFor >= cfg.timeExitSlots ||
+              (note.bestRatio >= cfg.trailArm && ratio <= note.bestRatio * cfg.trailGiveback);
+
+        if (shouldExit) {
+          if (out.length < batchCap && spendable >= fee) {
+            // Each refusal buys a wider tolerance next time, so a stop or
+            // probe exit eventually lands instead of riding to flattening.
+            const opening = note.role === 'main' ? 3000 : 800;
+            out.push({
+              side: 'sell',
+              mint,
+              token_amount: pos.token_amount,
+              max_slippage_bps: Math.min(10_000, opening + note.exitRefusals * 2500),
+            });
+            note.exitSent = true;
+            spendable -= fee;
+          }
+          return;
+        }
+
+        // A main that is working earns exactly one add, once it has had a
+        // few slots to prove the move and is up by the pyramid trigger.
+        if (note.role !== 'main' || note.added) return;
+        if (ratio < cfg.pyramidAt || heldFor < 10 || out.length >= batchCap) return;
+        const cap = trimmedCap(state, mint);
+        const addSize = pyramidStake > cap ? cap : pyramidStake;
+        if (addSize < toLamports(0.02)) return;
+        if (mainExposure + addSize > exposureCeiling + pyramidStake) return;
+        if (spendable < addSize + fee) return;
+        out.push({ side: 'buy', mint, quote_lamports: addSize, max_slippage_bps: 1200 });
+        note.added = true;
+        mainExposure += addSize;
+        spendable -= addSize + fee;
+      });
+
+      const slotsCommitted = state.committedPositionCount() + queuedBuys(out);
       const positionCap = state.hello.caps.max_open_positions;
 
-      // ---- main entry: best second-wave candidate touched this batch
-      if (
-        mainCount < P.maxMain &&
-        committed < positionCap &&
-        slot - lastMainEntrySlot >= P.entryCooldown &&
-        equity(state) >= EQUITY_FLOOR &&
-        orders.length < orderCap
-      ) {
-        let bestMint: string | null = null;
-        let bestScore = -Infinity;
-        for (const mint of touched) {
-          if (held.has(mint) || mainTraded.has(mint) || pending.has(mint)) continue;
+      // --- Main entry: the strongest second wave among coins active now ---
+      const mainGateOpen =
+        mainSlotsUsed < cfg.maxMain &&
+        slotsCommitted < positionCap &&
+        now - lastMainAt >= cfg.entryCooldown &&
+        markedEquity(state) >= equityFloor &&
+        out.length < batchCap;
+      if (mainGateOpen) {
+        let pick: string | null = null;
+        let pickScore = -Infinity;
+        active.forEach((mint) => {
+          if (open.has(mint) || mainEver.has(mint) || inFlight.has(mint)) return;
           const curve = state.curves.get(mint);
-          const w = watch.get(mint);
-          if (curve === undefined || w === undefined || curve.complete) continue;
-          const born = curve.created_slot ?? w.firstSeen;
-          if (slot - born < P.minAgeSlots) continue;
-          if (curve.real_quote_reserves < MIN_RESERVE) continue;
-          const price = priceOf(state, mint);
-          if (price <= 0) continue;
-          // price ~lookback slots ago: latest sample at or before slot-lookback
-          let base = 0;
-          let high = 0;
-          for (const s of w.samples) {
-            if (s.slot <= slot - P.lookback) base = s.price;
-            if (s.slot >= slot - P.lookback && s.price > high) high = s.price;
+          const watch = watches.get(mint);
+          if (!curve || !watch || curve.complete) return;
+          const bornAt = curve.created_slot ?? watch.seenFrom;
+          if (now - bornAt < cfg.minAgeSlots) return;
+          if (curve.real_quote_reserves < reserveFloor) return;
+          const px = spotPx(state, mint);
+          if (px <= 0) return;
+
+          const cutoff = now - cfg.lookback;
+          const base = windowBasePx(watch, cutoff);
+          let peak = 0;
+          for (const tick of watch.ticks) {
+            if (tick.at >= cutoff && tick.px > peak) peak = tick.px;
           }
-          if (base <= 0 || high <= 0) continue;
-          const rise = price / base;
-          if (rise < P.minRise) continue;
-          if (price < high * P.nearHigh) continue;
+          if (base <= 0 || peak <= 0) return;
+          const rise = px / base;
+          if (rise < cfg.minRise) return;
+          if (px < peak * cfg.nearHigh) return; // already rolling over
+
           const buyers = new Set<string>();
-          let netFlow = 0;
-          for (const t of w.trades) {
-            if (t.slot < slot - P.lookback) continue;
-            if (t.isBuy) {
-              buyers.add(t.user);
-              netFlow += t.solAmount;
+          let netInflow = 0;
+          for (const flow of watch.flows) {
+            if (flow.at < cutoff) continue;
+            if (flow.buy) {
+              buyers.add(flow.who);
+              netInflow += flow.sol;
             } else {
-              netFlow -= t.solAmount;
+              netInflow -= flow.sol;
             }
           }
-          if (buyers.size < P.minBuyers || netFlow <= 0) continue;
-          const cap = state.maxBuyLamports(mint);
-          if ((cap * 995n) / 1000n < MIN_STAKE) continue;
-          // score: breakout strength, breadth, and flow, mildly preferring depth
+          if (buyers.size < cfg.minBuyers || netInflow <= 0) return;
+          if (trimmedCap(state, mint) < smallestStake) return;
+
+          // Rank by climb first, then breadth and inflow, with a gentle
+          // preference for deeper reserves.
           const score =
             Math.log(rise) * 2 +
             Math.min(buyers.size, 40) / 40 +
-            Math.min(netFlow, 20) / 20 +
+            Math.min(netInflow, 20) / 20 +
             Math.min(Number(curve.real_quote_reserves) / 1e9, 80) / 400;
-          if (score > bestScore) {
-            bestScore = score;
-            bestMint = mint;
+          if (score > pickScore) {
+            pickScore = score;
+            pick = mint;
           }
-        }
-        if (bestMint !== null) {
-          const cap = state.maxBuyLamports(bestMint);
-          let size = STAKE;
-          const capSize = (cap * 995n) / 1000n;
-          if (size > capSize) size = capSize;
-          if (mainExposure + size <= MAX_EXPOSURE && free >= size + txFee) {
-            orders.push({ side: 'buy', mint: bestMint, quote_lamports: size, max_slippage_bps: 1200 });
-            held.set(bestMint, {
-              kind: 'main',
-              entrySlot: slot,
-              peakRatio: 1,
-              pyramided: false,
-              sellSent: false,
-              sellAttempts: 0,
+        });
+
+        if (pick !== null) {
+          const cap = trimmedCap(state, pick);
+          const stake = mainStake > cap ? cap : mainStake;
+          if (mainExposure + stake <= exposureCeiling && spendable >= stake + fee) {
+            out.push({ side: 'buy', mint: pick, quote_lamports: stake, max_slippage_bps: 1200 });
+            open.set(pick, {
+              role: 'main',
+              openedAt: now,
+              bestRatio: 1,
+              added: false,
+              exitSent: false,
+              exitRefusals: 0,
             });
-            mainTraded.add(bestMint);
-            lastMainEntrySlot = slot;
-            free -= size + txFee;
+            mainEver.add(pick);
+            lastMainAt = now;
+            spendable -= stake + fee;
           }
         }
       }
 
-      // ---- probe entry: paced, one at a time, until the guardrail is covered
-      const trips = roundTrips();
-      const probeDue =
-        trips < P.probeTargetTrips &&
-        elapsed >= nextProbeAt &&
-        elapsed <= PROBE_LAST_START &&
-        !probeInFlight;
-      if (
-        probeDue &&
-        state.committedPositionCount() + orders.filter((o) => o.side === 'buy').length < positionCap &&
-        orders.length < orderCap &&
-        free >= PROBE_SIZE + txFee
-      ) {
-        let bestMint: string | null = null;
-        let bestScore = -Infinity;
-        // Search every recently-active coin, not just this batch's: in a
-        // quiet batch the touched set may hold no calm liquid candidate and
-        // the guardrail pacing would slip.
-        for (const [mint, w0] of watch) {
-          if (slot - w0.lastTradeSlot > 150) continue;
-          if (held.has(mint) || pending.has(mint)) continue;
-          if (boughtBig.has(mint) && soldAfter.has(mint)) continue; // already counts
+      // --- Probe entry: paced coverage for the round-trip guardrail -------
+      const probeWanted =
+        completedTrips() < cfg.probeTargetTrips &&
+        elapsed >= probeNotBefore &&
+        elapsed <= PROBE_LATEST_START &&
+        !probeBusy;
+      const probeRoom =
+        state.committedPositionCount() + queuedBuys(out) < positionCap &&
+        out.length < batchCap &&
+        spendable >= PROBE_LAMPORTS + fee;
+      if (probeWanted && probeRoom) {
+        let pick: string | null = null;
+        let pickScore = -Infinity;
+        // Scan every recently active coin rather than only this batch's: a
+        // quiet batch might contain no calm liquid candidate, and the
+        // pacing should not slip for that.
+        watches.forEach((watch, mint) => {
+          if (now - watch.lastFlowAt > 150) return;
+          if (open.has(mint) || inFlight.has(mint)) return;
+          if (bigBuys.has(mint) && laterSells.has(mint)) return; // already counted
           const curve = state.curves.get(mint);
-          const w = watch.get(mint);
-          if (curve === undefined || w === undefined || curve.complete) continue;
-          if (curve.real_quote_reserves < PROBE_MIN_RESERVE) continue;
-          const born = curve.created_slot ?? w.firstSeen;
-          if (slot - born < 30) continue;
-          if (state.maxBuyLamports(mint) < PROBE_SIZE) continue;
-          const price = priceOf(state, mint);
-          if (price <= 0) continue;
-          let base = 0;
-          for (const s of w.samples) if (s.slot <= slot - P.lookback) base = s.price;
-          const drift = base > 0 ? price / base : 1;
-          if (drift < 0.7 || drift > 1.8) continue; // avoid collapsing/exploding coins
-          let recent = 0;
-          for (const t of w.trades) if (t.slot >= slot - P.lookback) recent += 1;
-          if (recent < 1) continue;
-          const score = Math.min(Number(curve.real_quote_reserves) / 1e9, 100) - Math.abs(drift - 1.05) * 50;
-          if (score > bestScore) {
-            bestScore = score;
-            bestMint = mint;
+          if (!curve || curve.complete) return;
+          if (curve.real_quote_reserves < PROBE_RESERVE_FLOOR) return;
+          const bornAt = curve.created_slot ?? watch.seenFrom;
+          if (now - bornAt < 30) return;
+          if (state.maxBuyLamports(mint) < PROBE_LAMPORTS) return;
+          const px = spotPx(state, mint);
+          if (px <= 0) return;
+          const base = windowBasePx(watch, now - cfg.lookback);
+          const drift = base > 0 ? px / base : 1;
+          if (drift < 0.7 || drift > 1.8) return; // collapsing or exploding
+          let recentFlows = 0;
+          for (const flow of watch.flows) {
+            if (flow.at >= now - cfg.lookback) recentFlows++;
           }
-        }
-        if (bestMint !== null) {
-          orders.push({ side: 'buy', mint: bestMint, quote_lamports: PROBE_SIZE, max_slippage_bps: 500 });
-          held.set(bestMint, {
-            kind: 'probe',
-            entrySlot: slot,
-            peakRatio: 1,
-            pyramided: true,
-            sellSent: false,
-            sellAttempts: 0,
+          if (recentFlows < 1) return;
+          const score =
+            Math.min(Number(curve.real_quote_reserves) / 1e9, 100) -
+            Math.abs(drift - 1.05) * 50;
+          if (score > pickScore) {
+            pickScore = score;
+            pick = mint;
+          }
+        });
+
+        if (pick !== null) {
+          out.push({
+            side: 'buy',
+            mint: pick,
+            quote_lamports: PROBE_LAMPORTS,
+            max_slippage_bps: 500,
           });
-          probeInFlight = true;
-          nextProbeAt = elapsed + P.probeInterval;
-          free -= PROBE_SIZE + txFee;
+          open.set(pick, {
+            role: 'probe',
+            openedAt: now,
+            bestRatio: 1,
+            added: true, // probes never pyramid
+            exitSent: false,
+            exitRefusals: 0,
+          });
+          probeBusy = true;
+          probeNotBefore = elapsed + cfg.probeInterval;
+          spendable -= PROBE_LAMPORTS + fee;
         } else {
-          nextProbeAt = elapsed + 60; // retry soon; no calm liquid coin this batch
+          probeNotBefore = elapsed + 60; // nothing suitable; look again soon
         }
       }
 
-      return orders;
+      return out;
     },
   };
 }
