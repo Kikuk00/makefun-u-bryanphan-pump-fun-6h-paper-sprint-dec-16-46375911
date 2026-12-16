@@ -1,8 +1,10 @@
-// Pump.fun 6H Paper Sprint (Dec 16) entry: second-wave breakout bot.
-// The grader runs `node /bot/main.ts`; the strategy lives in strategy.ts and
-// the SDK shim is the kit's sdk/ts/makefun-bot.ts, vendored byte for byte.
-// Protocol: the harness sends a hello, then one batch per slot; the bot
-// answers each batch with its orders for that slot.
+// Entry point for the Dec 16 pump.fun six-hour paper sprint.
+//
+// The grader launches this file directly with Node. All trading decisions
+// live in strategy.ts; the vendored SDK shim in vendor/makefun-bot.ts owns
+// the stdin/stdout JSON-lines conversation with the harness (a hello, then
+// one batch per slot, answered with that slot's orders). This file only
+// connects the two.
 
 import { runBot } from './vendor/makefun-bot.ts';
 import { createStrategy } from './strategy.ts';
